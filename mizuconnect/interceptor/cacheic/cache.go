@@ -1,4 +1,4 @@
-package cacheintp
+package cacheic
 
 import (
 	"context"

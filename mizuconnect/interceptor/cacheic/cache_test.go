@@ -1,4 +1,4 @@
-package cacheintp
+package cacheic
 
 import (
 	"context"
@@ -14,7 +14,7 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
-func TestCacheintp_WrapUnary_CacheHit(t *testing.T) {
+func TestCacheic_WrapUnary_CacheHit(t *testing.T) {
 	var calls atomic.Int64
 	next := connect.UnaryFunc(func(ctx context.Context, ar connect.AnyRequest) (connect.AnyResponse, error) {
 		calls.Add(1)
@@ -37,7 +37,7 @@ func TestCacheintp_WrapUnary_CacheHit(t *testing.T) {
 	assert.EqualValues(t, 1, calls.Load(), "second identical request must hit the cache")
 }
 
-func TestCacheintp_WrapUnary_ZeroExpiryBypasses(t *testing.T) {
+func TestCacheic_WrapUnary_ZeroExpiryBypasses(t *testing.T) {
 	var calls atomic.Int64
 	next := connect.UnaryFunc(func(ctx context.Context, ar connect.AnyRequest) (connect.AnyResponse, error) {
 		calls.Add(1)
@@ -56,7 +56,7 @@ func TestCacheintp_WrapUnary_ZeroExpiryBypasses(t *testing.T) {
 	assert.EqualValues(t, 2, calls.Load(), "zero expiry must pass through uncached")
 }
 
-func TestCacheintp_WrapUnary_ExpiresAfterTTL(t *testing.T) {
+func TestCacheic_WrapUnary_ExpiresAfterTTL(t *testing.T) {
 	var calls atomic.Int64
 	next := connect.UnaryFunc(func(ctx context.Context, ar connect.AnyRequest) (connect.AnyResponse, error) {
 		calls.Add(1)
@@ -83,7 +83,7 @@ func TestCacheintp_WrapUnary_ExpiresAfterTTL(t *testing.T) {
 	assert.EqualValues(t, 2, calls.Load(), "entry must expire after the keyFunc TTL")
 }
 
-func TestCacheintp_WrapUnary_SingleFlightConcurrent(t *testing.T) {
+func TestCacheic_WrapUnary_SingleFlightConcurrent(t *testing.T) {
 	wantErr := errors.New("upstream error")
 
 	cases := []struct {
