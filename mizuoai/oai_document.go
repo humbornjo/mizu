@@ -14,7 +14,9 @@ import (
 	"github.com/pb33f/libopenapi-validator"
 	"github.com/pb33f/libopenapi/datamodel/high/base"
 	v3 "github.com/pb33f/libopenapi/datamodel/high/v3"
+	libopenapijson "github.com/pb33f/libopenapi/json"
 	"github.com/pb33f/libopenapi/orderedmap"
+	"go.yaml.in/yaml/v4"
 
 	"github.com/humbornjo/mizu/mizuoai/internal"
 	"github.com/humbornjo/mizu/mizuoai/internal/serde"
@@ -51,6 +53,9 @@ type documentConfig struct {
 	patchedSchemas  map[string]string
 	operationIds    map[string]string
 	operationRoutes map[string]bool
+
+	prunePatchedSchemas bool
+	schemaNameFunc      func(canonical string) string
 }
 
 // FromRaw builds the base document from a raw OpenAPI document, panicking
@@ -257,8 +262,7 @@ func (c *documentConfig) Render(format RenderFormat) ([]byte, error) {
 		}
 	}
 
-	// MergeDocument returns a copy safe to touch; base survives for the serve-time Render. MergeComponents is the
-	// exception — its replace semantics are idempotent.
+	// MergeDocument returns a copy safe to touch; base and override survive intact for repeated Render calls.
 	document := internal.MergeDocument(c.base, c.override)
 	if document.Info.Version == "" {
 		document.Info.Version = "1.0.0"
@@ -267,14 +271,62 @@ func (c *documentConfig) Render(format RenderFormat) ([]byte, error) {
 	// Both renderers work on the hand-built model — no low-level document is attached.
 	var rendered []byte
 	var err error
-	switch format {
-	case _RENDER_FORMAT_JSON:
-		rendered, err = document.RenderJSON("  ")
-	default:
-		rendered, err = document.Render()
-	}
-	if err != nil {
-		return nil, fmt.Errorf("render OpenAPI document: %w", err)
+	if !c.prunePatchedSchemas && c.schemaNameFunc == nil {
+		switch format {
+		case _RENDER_FORMAT_JSON:
+			rendered, err = document.RenderJSON("  ")
+		default:
+			rendered, err = document.Render()
+		}
+		if err != nil {
+			return nil, fmt.Errorf("render OpenAPI document: %w", err)
+		}
+	} else {
+		raw, err := document.Render()
+		if err != nil {
+			return nil, fmt.Errorf("render OpenAPI document: %w", err)
+		}
+		var docNode yaml.Node
+		if err := yaml.Unmarshal(raw, &docNode); err != nil {
+			return nil, fmt.Errorf("decode rendered OpenAPI document: %w", err)
+		}
+		if len(docNode.Content) == 0 {
+			return nil, errors.New("render OpenAPI document: empty YAML document")
+		}
+		root := docNode.Content[0]
+
+		if c.prunePatchedSchemas && len(c.patchedSchemas) > 0 {
+			prunable := make(map[string]bool, len(c.patchedSchemas))
+			for name := range c.patchedSchemas {
+				if c.base.Components != nil && c.base.Components.Schemas != nil {
+					if _, inBase := c.base.Components.Schemas.Get(name); inBase {
+						continue
+					}
+				}
+				prunable[name] = true
+			}
+			internal.PruneSchemas(root, prunable)
+		}
+
+		if c.schemaNameFunc != nil {
+			skip := make(map[string]bool, len(c.overridedNames))
+			for _, name := range c.overridedNames {
+				skip[name] = true
+			}
+			if err := internal.RenameSchemas(root, skip, c.schemaNameFunc); err != nil {
+				return nil, fmt.Errorf("rename OpenAPI schemas: %w", err)
+			}
+		}
+
+		switch format {
+		case _RENDER_FORMAT_JSON:
+			rendered, err = libopenapijson.YAMLNodeToJSON(root, "  ")
+		default:
+			rendered, err = yaml.Marshal(root)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("encode OpenAPI document: %w", err)
+		}
 	}
 
 	// Validate what is served, not the in-memory model: re-parse the rendered bytes and check them against the spec
@@ -372,7 +424,12 @@ func WithDocumentComponents(components *v3.Components) DocumentOption {
 		if components == nil {
 			return
 		}
-		c.override.Components = components
+		c.override.Components = internal.MergeComponents(c.override.Components, components)
+		if components.Schemas != nil {
+			for name := range components.Schemas.FromOldest() {
+				delete(c.patchedSchemas, name)
+			}
+		}
 	}
 }
 
@@ -419,6 +476,28 @@ func WithDocumentSchemaName[T any](name string) DocumentOption {
 			panic("OpenAPI schema name cannot be empty")
 		}
 		c.overridedNames[internal.CanonicalTypeName(reflect.TypeFor[T]())] = name
+	}
+}
+
+// WithDocumentPrunePatchedSchemas removes unreachable schemas contributed
+// by WithDocumentPatch during Render. Reflected schemas, WithDocumentBase
+// schemas, WithDocumentComponents schemas, and any patched schemas
+// reachable from paths, webhooks, non-schema components, or other kept
+// schemas are preserved.
+func WithDocumentPrunePatchedSchemas() DocumentOption {
+	return func(c *documentConfig) {
+		c.prunePatchedSchemas = true
+	}
+}
+
+// WithDocumentSchemaNameFunc rewrites surviving component schema keys and
+// all local schema references across the document after merging and
+// pruning. Names explicitly set via WithDocumentSchemaName are left
+// unchanged. Render returns an error if fn returns an empty or invalid
+// OpenAPI component key or maps two surviving schemas to the same name.
+func WithDocumentSchemaNameFunc(fn func(canonical string) string) DocumentOption {
+	return func(c *documentConfig) {
+		c.schemaNameFunc = fn
 	}
 }
 
@@ -518,6 +597,9 @@ func WithDocumentWebhook(name string, item *v3.PathItem) DocumentOption {
 	return func(c *documentConfig) {
 		if name == "" || item == nil {
 			panic("OpenAPI webhook name and path item are required")
+		}
+		if c.override.Webhooks == nil {
+			c.override.Webhooks = orderedmap.New[string, *v3.PathItem]()
 		}
 		c.override.Webhooks.Set(name, item)
 	}

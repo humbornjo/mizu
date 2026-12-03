@@ -396,8 +396,8 @@ func MergeOperation(base, override *v3.Operation) *v3.Operation {
 // override when set, Info merges field-wise, list fields concatenate
 // base's entries then override's, and map fields merge key-wise with
 // override replacing duplicates. Paths carries over from base untouched
-// — operations accumulate there at registration. The result shares
-// base's Components, whose maps gain override's entries in place.
+// — operations accumulate there at registration. Components and Webhooks
+// are merged into fresh copies so neither base nor override is mutated.
 func MergeDocument(base, override *v3.Document) *v3.Document {
 	document := &v3.Document{}
 	if base != nil {
@@ -451,14 +451,14 @@ func MergeDocument(base, override *v3.Document) *v3.Document {
 	document.Tags = append(append([]*highbase.Tag{}, document.Tags...), override.Tags...)
 	document.Security = append(append([]*highbase.SecurityRequirement{}, document.Security...), override.Security...)
 
-	document.Webhooks = MergeComponentMap(document.Webhooks, override.Webhooks)
+	document.Webhooks = MergeComponentMap(MergeComponentMap(nil, document.Webhooks), override.Webhooks)
 	document.Extensions = MergeExtensions(document.Extensions, override.Extensions)
 
 	if override.ExternalDocs != nil {
 		document.ExternalDocs = override.ExternalDocs
 	}
 
-	document.Components = MergeComponents(document.Components, override.Components)
+	document.Components = MergeComponents(MergeComponents(nil, document.Components), override.Components)
 
 	return document
 }
@@ -514,4 +514,333 @@ func MergeExtensions(target, override *orderedmap.Map[string, *yaml.Node]) *orde
 		extensions.Set(key, value)
 	}
 	return extensions
+}
+
+const _SCHEMA_REF_PREFIX = "#/components/schemas/"
+
+// PruneSchemas removes any schema in prunable from root's
+// components.schemas that is not transitively reachable via $ref or
+// discriminator.mapping from paths, webhooks, non-schema components, or
+// any non-prunable schema. Empty schemas and components mappings are
+// removed.
+func PruneSchemas(root *yaml.Node, prunable map[string]bool) {
+	if root == nil || len(prunable) == 0 {
+		return
+	}
+	root = resolveAliasNode(root)
+	if root == nil || root.Kind != yaml.MappingNode {
+		return
+	}
+	componentsNode := mappingValue(root, "components")
+	schemasNode := mappingValue(componentsNode, "schemas")
+	if schemasNode == nil || schemasNode.Kind != yaml.MappingNode || len(schemasNode.Content) == 0 {
+		return
+	}
+
+	schemaNodes := make(map[string]*yaml.Node, len(schemasNode.Content)/2)
+	hasPrunable := false
+	for i := 0; i+1 < len(schemasNode.Content); i += 2 {
+		keyNode, valNode := schemasNode.Content[i], schemasNode.Content[i+1]
+		if keyNode.Kind != yaml.ScalarNode {
+			continue
+		}
+		schemaNodes[keyNode.Value] = valNode
+		if prunable[keyNode.Value] {
+			hasPrunable = true
+		}
+	}
+	if !hasPrunable {
+		return
+	}
+
+	reachable := make(map[string]bool, len(schemaNodes))
+	queue := make([]string, 0, len(schemaNodes))
+	mark := func(name string) {
+		if _, exists := schemaNodes[name]; !exists || reachable[name] {
+			return
+		}
+		reachable[name] = true
+		queue = append(queue, name)
+	}
+
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		keyNode, valNode := root.Content[i], root.Content[i+1]
+		if keyNode.Kind == yaml.ScalarNode && keyNode.Value == "components" {
+			continue
+		}
+		collectSchemaRefs(valNode, schemaNodes, mark)
+	}
+
+	for i := 0; i+1 < len(componentsNode.Content); i += 2 {
+		keyNode, valNode := componentsNode.Content[i], componentsNode.Content[i+1]
+		if keyNode.Kind == yaml.ScalarNode && keyNode.Value == "schemas" {
+			continue
+		}
+		collectSchemaRefs(valNode, schemaNodes, mark)
+	}
+
+	for i := 0; i+1 < len(schemasNode.Content); i += 2 {
+		keyNode := schemasNode.Content[i]
+		if keyNode.Kind == yaml.ScalarNode && !prunable[keyNode.Value] {
+			mark(keyNode.Value)
+		}
+	}
+
+	for len(queue) > 0 {
+		name := queue[0]
+		queue = queue[1:]
+		collectSchemaRefs(schemaNodes[name], schemaNodes, mark)
+	}
+
+	filtered := make([]*yaml.Node, 0, len(schemasNode.Content))
+	for i := 0; i+1 < len(schemasNode.Content); i += 2 {
+		keyNode, valNode := schemasNode.Content[i], schemasNode.Content[i+1]
+		if keyNode.Kind == yaml.ScalarNode && prunable[keyNode.Value] && !reachable[keyNode.Value] {
+			continue
+		}
+		filtered = append(filtered, keyNode, valNode)
+	}
+	schemasNode.Content = filtered
+
+	deleteKey := func(mapping *yaml.Node, key string) {
+		kept := make([]*yaml.Node, 0, len(mapping.Content))
+		for i := 0; i+1 < len(mapping.Content); i += 2 {
+			if mapping.Content[i].Kind == yaml.ScalarNode && mapping.Content[i].Value == key {
+				continue
+			}
+			kept = append(kept, mapping.Content[i], mapping.Content[i+1])
+		}
+		mapping.Content = kept
+	}
+	if len(schemasNode.Content) == 0 {
+		deleteKey(componentsNode, "schemas")
+	}
+	if len(componentsNode.Content) == 0 {
+		deleteKey(root, "components")
+	}
+}
+
+// RenameSchemas applies fn to every surviving key in root's
+// components.schemas (except keys in skip) and rewrites all matching
+// #/components/schemas/<old> $ref and discriminator.mapping references
+// across root. Returns an error if fn returns an empty or invalid
+// OpenAPI component key or maps two distinct surviving schemas to the
+// same name.
+func RenameSchemas(root *yaml.Node, skip map[string]bool, fn func(string) string) error {
+	if root == nil || fn == nil {
+		return nil
+	}
+	root = resolveAliasNode(root)
+	if root == nil || root.Kind != yaml.MappingNode {
+		return nil
+	}
+	componentsNode := mappingValue(root, "components")
+	schemasNode := mappingValue(componentsNode, "schemas")
+	if schemasNode == nil || schemasNode.Kind != yaml.MappingNode || len(schemasNode.Content) == 0 {
+		return nil
+	}
+
+	isValidKey := func(name string) bool {
+		if name == "" {
+			return false
+		}
+		for i := range len(name) {
+			c := name[i]
+			valid := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+				c == '.' || c == '-' || c == '_'
+			if !valid {
+				return false
+			}
+		}
+		return true
+	}
+
+	renames := make(map[string]string)
+	targets := make(map[string]string, len(schemasNode.Content)/2)
+	for i := 0; i+1 < len(schemasNode.Content); i += 2 {
+		keyNode := schemasNode.Content[i]
+		if keyNode.Kind != yaml.ScalarNode {
+			continue
+		}
+		oldName := keyNode.Value
+		newName := oldName
+		if !skip[oldName] {
+			newName = fn(oldName)
+			if newName == "" {
+				return fmt.Errorf("schema name func returned empty name for %q", oldName)
+			}
+			if !isValidKey(newName) {
+				return fmt.Errorf("schema name %q (from %q) is invalid: must match ^[a-zA-Z0-9.\\-_]+$", newName, oldName)
+			}
+		}
+		if prev, exists := targets[newName]; exists {
+			return fmt.Errorf("schema name collision: %q and %q both map to %q", prev, oldName, newName)
+		}
+		targets[newName] = oldName
+		if newName != oldName {
+			renames[oldName] = newName
+		}
+	}
+
+	if len(renames) == 0 {
+		return nil
+	}
+
+	for i := 0; i+1 < len(schemasNode.Content); i += 2 {
+		keyNode := schemasNode.Content[i]
+		if keyNode.Kind != yaml.ScalarNode {
+			continue
+		}
+		if newName, ok := renames[keyNode.Value]; ok {
+			keyNode.Value = newName
+			keyNode.Tag = "!!str"
+		}
+	}
+
+	rewriteSchemaRefs(root, renames)
+	return nil
+}
+
+func resolveAliasNode(node *yaml.Node) *yaml.Node {
+	for node != nil && node.Kind == yaml.AliasNode {
+		node = node.Alias
+	}
+	return node
+}
+
+func mappingValue(node *yaml.Node, key string) *yaml.Node {
+	node = resolveAliasNode(node)
+	if node == nil || node.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		if node.Content[i].Kind == yaml.ScalarNode && node.Content[i].Value == key {
+			return resolveAliasNode(node.Content[i+1])
+		}
+	}
+	return nil
+}
+
+func parseSchemaRef(ref string) (name string, suffix string, ok bool) {
+	rest, found := strings.CutPrefix(ref, _SCHEMA_REF_PREFIX)
+	if !found || rest == "" {
+		return "", "", false
+	}
+	name, restSuffix, hasSuffix := strings.Cut(rest, "/")
+	if name == "" {
+		return "", "", false
+	}
+	if hasSuffix {
+		return name, "/" + restSuffix, true
+	}
+	return name, "", true
+}
+
+func collectSchemaRefs(root *yaml.Node, schemas map[string]*yaml.Node, onRef func(string)) {
+	visited := make(map[*yaml.Node]bool)
+	var walk func(*yaml.Node)
+	walk = func(node *yaml.Node) {
+		node = resolveAliasNode(node)
+		if node == nil || visited[node] {
+			return
+		}
+		visited[node] = true
+		switch node.Kind {
+		case yaml.DocumentNode, yaml.SequenceNode:
+			for _, child := range node.Content {
+				walk(child)
+			}
+		case yaml.MappingNode:
+			for i := 0; i+1 < len(node.Content); i += 2 {
+				keyNode, valNode := node.Content[i], node.Content[i+1]
+				if keyNode.Kind == yaml.ScalarNode && keyNode.Value == "$ref" {
+					target := resolveAliasNode(valNode)
+					if target != nil && target.Kind == yaml.ScalarNode {
+						if name, _, ok := parseSchemaRef(target.Value); ok {
+							onRef(name)
+						}
+						continue
+					}
+				}
+				if keyNode.Kind == yaml.ScalarNode && keyNode.Value == "discriminator" {
+					if mappingNode := mappingValue(valNode, "mapping"); mappingNode != nil && mappingNode.Kind == yaml.MappingNode {
+						for j := 0; j+1 < len(mappingNode.Content); j += 2 {
+							target := resolveAliasNode(mappingNode.Content[j+1])
+							if target == nil || target.Kind != yaml.ScalarNode {
+								continue
+							}
+							if name, _, ok := parseSchemaRef(target.Value); ok {
+								onRef(name)
+							} else if _, exists := schemas[target.Value]; exists {
+								onRef(target.Value)
+							}
+						}
+						visited[mappingNode] = true
+					}
+				}
+				walk(valNode)
+			}
+		}
+	}
+	walk(root)
+}
+
+func rewriteSchemaRefs(root *yaml.Node, renames map[string]string) {
+	visited := make(map[*yaml.Node]bool)
+	var walk func(*yaml.Node)
+	walk = func(node *yaml.Node) {
+		node = resolveAliasNode(node)
+		if node == nil || visited[node] {
+			return
+		}
+		visited[node] = true
+		switch node.Kind {
+		case yaml.DocumentNode, yaml.SequenceNode:
+			for _, child := range node.Content {
+				walk(child)
+			}
+		case yaml.MappingNode:
+			for i := 0; i+1 < len(node.Content); i += 2 {
+				keyNode, valNode := node.Content[i], node.Content[i+1]
+				if keyNode.Kind == yaml.ScalarNode && keyNode.Value == "$ref" {
+					target := resolveAliasNode(valNode)
+					if target != nil && target.Kind == yaml.ScalarNode {
+						if !visited[target] {
+							visited[target] = true
+							if name, suffix, ok := parseSchemaRef(target.Value); ok {
+								if renamed, found := renames[name]; found {
+									target.Value = _SCHEMA_REF_PREFIX + renamed + suffix
+									target.Tag = "!!str"
+								}
+							}
+						}
+						continue
+					}
+				}
+				if keyNode.Kind == yaml.ScalarNode && keyNode.Value == "discriminator" {
+					if mappingNode := mappingValue(valNode, "mapping"); mappingNode != nil && mappingNode.Kind == yaml.MappingNode && !visited[mappingNode] {
+						visited[mappingNode] = true
+						for j := 0; j+1 < len(mappingNode.Content); j += 2 {
+							target := resolveAliasNode(mappingNode.Content[j+1])
+							if target == nil || target.Kind != yaml.ScalarNode || visited[target] {
+								continue
+							}
+							visited[target] = true
+							if name, suffix, ok := parseSchemaRef(target.Value); ok {
+								if renamed, found := renames[name]; found {
+									target.Value = _SCHEMA_REF_PREFIX + renamed + suffix
+									target.Tag = "!!str"
+								}
+							} else if renamed, found := renames[target.Value]; found {
+								target.Value = renamed
+								target.Tag = "!!str"
+							}
+						}
+					}
+				}
+				walk(valNode)
+			}
+		}
+	}
+	walk(root)
 }
