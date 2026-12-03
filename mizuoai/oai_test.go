@@ -276,6 +276,7 @@ func TestMizuOai_Rx_Read_FormData(t *testing.T) {
 				require.NoError(t, err)
 				_, err = fieldSubscribe.Write([]byte("true"))
 				require.NoError(t, err)
+				require.NoError(t, writer.Close())
 
 				req := httptest.NewRequest("POST", "/form", body)
 				req.Header.Set("Content-Type", writer.FormDataContentType())
