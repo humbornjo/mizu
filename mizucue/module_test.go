@@ -291,3 +291,214 @@ func TestMizucue_LoadModuleRejectsFIFO(t *testing.T) {
 		t.Fatal("LoadModule() blocked on FIFO")
 	}
 }
+
+func TestMizucue_OpenAPIsExcludeAttribute(t *testing.T) {
+	tests := []struct {
+		name        string
+		files       fstest.MapFS
+		pkgPath     string
+		wantSchemas []string
+		omitSchemas []string
+		check       func(t *testing.T, schemas map[string]any)
+	}{
+		{
+			name: "unreferenced operation omitted",
+			files: fstest.MapFS{
+				"cue.mod/module.cue": {Data: []byte(_TEST_MODULE_CUE)},
+				"app/schema.cue": {Data: []byte(`package app
+
+#FooOperation: {
+	summary:     "List items"
+	operationId: "listItems"
+	responses: "200": description: "ok"
+	unsupported: string & != "x"
+} @openapi(-)
+
+#Keep: {
+	name: string
+}
+`)},
+			},
+			pkgPath:     "example.com/test/app",
+			wantSchemas: []string{"example.com.test.app.Keep"},
+			omitSchemas: []string{"example.com.test.app.FooOperation"},
+		},
+		{
+			name: "referenced helper omitted and inlined",
+			files: fstest.MapFS{
+				"cue.mod/module.cue": {Data: []byte(_TEST_MODULE_CUE)},
+				"app/schema.cue": {Data: []byte(`package app
+
+#Helper: {
+	code:  string
+	label: string
+} @openapi(-)
+
+#Item: {
+	id:   string
+	meta: #Helper
+}
+`)},
+			},
+			pkgPath:     "example.com/test/app",
+			wantSchemas: []string{"example.com.test.app.Item"},
+			omitSchemas: []string{"example.com.test.app.Helper"},
+			check: func(t *testing.T, schemas map[string]any) {
+				t.Helper()
+				item := schemas["example.com.test.app.Item"].(map[string]any)
+				props := item["properties"].(map[string]any)
+				meta := props["meta"].(map[string]any)
+				if _, hasRef := meta["$ref"]; hasRef {
+					t.Fatalf("meta should be inlined, got %#v", meta)
+				}
+				metaProps, ok := meta["properties"].(map[string]any)
+				if !ok {
+					t.Fatalf("meta properties missing: %#v", meta)
+				}
+				if _, ok := metaProps["code"]; !ok {
+					t.Fatalf("meta.code missing: %#v", metaProps)
+				}
+				if _, ok := metaProps["label"]; !ok {
+					t.Fatalf("meta.label missing: %#v", metaProps)
+				}
+			},
+		},
+		{
+			name: "declaration and multiple openapi attributes omitted",
+			files: fstest.MapFS{
+				"cue.mod/module.cue": {Data: []byte(_TEST_MODULE_CUE)},
+				"app/schema.cue": {Data: []byte(`package app
+
+#DeclOmitted: {
+	@openapi(-)
+	hidden: string
+}
+
+#MultiAttrOmitted: {
+	secret: string
+} @openapi(custom) @openapi( - )
+
+#Keep: {
+	id: string
+}
+`)},
+			},
+			pkgPath: "example.com/test/app",
+			wantSchemas: []string{
+				"example.com.test.app.Keep",
+			},
+			omitSchemas: []string{
+				"example.com.test.app.DeclOmitted",
+				"example.com.test.app.MultiAttrOmitted",
+			},
+		},
+		{
+			name: "normal and non-excluding attributes emitted",
+			files: fstest.MapFS{
+				"cue.mod/module.cue": {Data: []byte(_TEST_MODULE_CUE)},
+				"app/schema.cue": {Data: []byte(`package app
+
+#Plain: {
+	name: string
+}
+
+#OtherOpenAPIAttr: {
+	title: string
+} @openapi(custom)
+
+#OtherAttr: {
+	flag: bool
+} @other(-)
+`)},
+			},
+			pkgPath: "example.com/test/app",
+			wantSchemas: []string{
+				"example.com.test.app.Plain",
+				"example.com.test.app.OtherOpenAPIAttr",
+				"example.com.test.app.OtherAttr",
+			},
+		},
+		{
+			name: "cross-package referenced helper omitted and inlined",
+			files: fstest.MapFS{
+				"cue.mod/module.cue": {Data: []byte(_TEST_MODULE_CUE)},
+				"lib/schema.cue": {Data: []byte(`package lib
+
+#Helper: {
+	code: string
+} @openapi(-)
+`)},
+				"app/schema.cue": {Data: []byte(`package app
+
+import "example.com/test/lib"
+
+#Item: {
+	meta: lib.#Helper
+}
+`)},
+			},
+			pkgPath:     "example.com/test/app",
+			wantSchemas: []string{"example.com.test.app.Item"},
+			omitSchemas: []string{"example.com.test.lib.Helper"},
+			check: func(t *testing.T, schemas map[string]any) {
+				t.Helper()
+				item := schemas["example.com.test.app.Item"].(map[string]any)
+				meta := item["properties"].(map[string]any)["meta"].(map[string]any)
+				if _, hasRef := meta["$ref"]; hasRef {
+					t.Fatalf("cross-package meta should be inlined, got %#v", meta)
+				}
+				metaProps, ok := meta["properties"].(map[string]any)
+				if !ok {
+					t.Fatalf("cross-package meta properties missing: %#v", meta)
+				}
+				if _, ok := metaProps["code"]; !ok {
+					t.Fatalf("cross-package meta.code missing: %#v", metaProps)
+				}
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mod, err := mizucue.LoadModule(tc.files)
+			if err != nil {
+				t.Fatal(err)
+			}
+			docs, err := mod.OpenAPIs(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var schemas map[string]any
+			for path, data := range docs {
+				if path != tc.pkgPath {
+					continue
+				}
+				var doc map[string]any
+				if err := json.Unmarshal(data, &doc); err != nil {
+					t.Fatalf("package %s: invalid JSON: %v", path, err)
+				}
+				if components, ok := doc["components"].(map[string]any); ok {
+					if got, ok := components["schemas"].(map[string]any); ok {
+						schemas = got
+					}
+				}
+			}
+			if schemas == nil {
+				t.Fatalf("package %s schemas not found", tc.pkgPath)
+			}
+			for _, want := range tc.wantSchemas {
+				if _, ok := schemas[want]; !ok {
+					t.Errorf("missing expected schema %q; got keys %#v", want, schemas)
+				}
+			}
+			for _, omit := range tc.omitSchemas {
+				if _, ok := schemas[omit]; ok {
+					t.Errorf("unexpected omitted schema %q present in %#v", omit, schemas)
+				}
+			}
+			if tc.check != nil {
+				tc.check(t, schemas)
+			}
+		})
+	}
+}

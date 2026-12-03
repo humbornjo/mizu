@@ -31,7 +31,8 @@ type Module interface {
 	// OpenAPIs generates the raw CUE OpenAPI document of every package and returns them as an import-path-ordered sequence
 	// of JSON bytes. Component names are qualified k8s-style with the definition's source package import path — the same
 	// shape as mizuoai's CanonicalTypeName — so same-named definitions from different packages coexist in one assembled
-	// document and references carry their provenance. A config NameFunc replaces the default naming; every other config
+	// document and references carry their provenance. Definitions annotated with @openapi(-) are omitted from
+	// components.schemas (and inlined where referenced). A config NameFunc replaces the default naming; every other config
 	// field passes to the generator untouched.
 	//
 	// Each package's import path travels as the sequence key — the declared module path and package dir without the
@@ -198,7 +199,9 @@ func (m *module) Instances() iter.Seq[*build.Instance] {
 // the definition name, aligned with mizuoai's CanonicalTypeName:
 // "example.com.mizucue.test.app.TestModel". Import path provenance makes
 // same-named definitions from different packages coexist in one document
-// instead of silently overwriting each other.
+// instead of silently overwriting each other. Definitions carrying
+// @openapi(-) return "" so CUE's OpenAPI generator omits them from
+// components.schemas (and inlines them where referenced).
 //
 // The generator calls the func with the instance value holding the
 // definition; for a cross-package reference that is the source package's
@@ -244,6 +247,11 @@ func (m *module) QualifiedNameFunc(current *build.Instance) func(cue.Value, cue.
 	return func(val cue.Value, path cue.Path) string {
 		source := current
 		if def := val.LookupPath(path); def.Exists() {
+			for _, attr := range def.Attributes(cue.ValueAttr) {
+				if attr.Name() == "openapi" && strings.TrimSpace(attr.Contents()) == "-" {
+					return ""
+				}
+			}
 			if filename := def.Pos().Filename(); filename != "" {
 				for _, instance := range m.instances {
 					if filepath.Dir(filename) == instance.Dir {
